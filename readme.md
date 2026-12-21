@@ -117,7 +117,7 @@ make mcp                          # (opcional) levanta tu servidor MCP en :7000 
 make stop                         # para todo lo anterior
 ```
 
-- **Conexión:** solo por variables de entorno (ver [`.env.example`](.env.example)), con autenticación por par de claves. La base de datos y el warehouse te llegan ya creados: `make deploy` crea dentro tus esquemas y objetos, y no puede requerir `ACCOUNTADMIN`.
+- **Conexión:** solo por variables de entorno (ver [`.env.example`](.env.example)), with autenticación por par de claves. La base de datos y el warehouse te llegan ya creados: `make deploy` crea dentro tus esquemas y objetos, y no puede requerir `ACCOUNTADMIN`.
 - **Origen y Kafka:** en la evaluación los levantamos nosotros y te pasamos `SOURCE_BASE_URL` y `KAFKA_BOOTSTRAP_SERVERS`. Si algo tuyo corre dentro de un contenedor, usa `SOURCE_BASE_URL_DOCKER` y `KAFKA_BOOTSTRAP_SERVERS_DOCKER`.
 - **Sin pasos manuales:** lo que no esté en el repo no existe para nosotros.
 
