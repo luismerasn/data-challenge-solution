@@ -10,7 +10,7 @@ def run_transformations():
     conn = get_connection()
     try:
         cursor = conn.cursor()
-        print("🔄 Transformando datos: BRONZE -> SILVER...")
+        print("Transformando datos: BRONZE -> SILVER...")
 
         # 1. Transformación SILVER.STORES_HIST (SCD Tipo 2)
         sql_stores_scd2 = """
@@ -230,7 +230,7 @@ def run_transformations():
         """
         cursor.execute(sql_tickets)
 
-        print("✨ Transformando datos: SILVER -> GOLD...")
+        print("Transformando datos: SILVER -> GOLD...")
 
         # 5. Transformación GOLD.DIM_STORE
         sql_dim_store = """
@@ -357,6 +357,6 @@ def run_transformations():
         """
         cursor.execute(sql_fact_sales)
 
-        print("✅ Transformación completada con éxito.")
+        print("Transformacion completada con exito.")
     finally:
         conn.close()

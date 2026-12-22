@@ -39,7 +39,7 @@ def extract_http_for_date(target_date: str, batch_id: str):
         if resp and resp.status_code == 200:
             store_data = resp.json()
             stores_list = store_data.get("stores", [])
-            print(f"📦 Extraídas {len(stores_list)} tiendas para {target_date}")
+            print(f"Extraidas {len(stores_list)} tiendas para {target_date}")
             sql = "INSERT INTO BRONZE.STORES_SNAPSHOT (RAW_DATA, SNAPSHOT_DATE, BATCH_ID) SELECT PARSE_JSON(v.s), v.d, v.b FROM VALUES (%s, %s, %s) AS v(s, d, b)"
             params_list = [(json.dumps(store), target_date, batch_id) for store in stores_list]
             if params_list:
@@ -50,7 +50,7 @@ def extract_http_for_date(target_date: str, batch_id: str):
         resp = fetch_with_retry(session, fx_url, params={"date": target_date})
         if resp and resp.status_code == 200:
             fx_data = resp.json()
-            print(f"💱 Extraídas {len(fx_data)} lecturas de tipos de cambio para {target_date}")
+            print(f"Extraidas {len(fx_data)} lecturas de tipos de cambio para {target_date}")
             sql = "INSERT INTO BRONZE.FX_RATES (RAW_DATA, FX_DATE, BATCH_ID) SELECT PARSE_JSON(v.s), v.d, v.b FROM VALUES (%s, %s, %s) AS v(s, d, b)"
             params_list = [(json.dumps(fx), fx.get("date", target_date), batch_id) for fx in fx_data]
             if params_list:
@@ -95,7 +95,7 @@ def extract_http_for_date(target_date: str, batch_id: str):
                                 row_dict[col_name] = val
                             pos_b_rows.append(row_dict)
 
-                        print(f"📊 Extraídas {len(pos_b_rows)} líneas de export POS_B ({file_info['file']})")
+                        print(f"Extraidas {len(pos_b_rows)} lineas de export POS_B ({file_info['file']})")
                         sql = "INSERT INTO BRONZE.POS_B_EXPORTS (RAW_DATA, EXPORT_DATE, BATCH_ID) SELECT PARSE_JSON(v.s), v.d, v.b FROM VALUES (%s, %s, %s) AS v(s, d, b)"
                         params_list = [(json.dumps(r), target_date, batch_id) for r in pos_b_rows]
                         if params_list:

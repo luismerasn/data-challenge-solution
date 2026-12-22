@@ -11,27 +11,27 @@ from src.extract_kafka import extract_kafka_for_date
 from src.transform import run_transformations
 
 def run_day_action(target_date: str):
-    print(f"📅 Iniciando integración para la fecha: {target_date}")
+    print(f"Iniciando integracion para la fecha: {target_date}")
     batch_id = str(uuid.uuid4())[:8]
 
     # 1. Extraer HTTP hacia Bronze
     try:
         extract_http_for_date(target_date, batch_id)
     except Exception as e:
-        print(f"⚠️ Aviso en extracción HTTP para {target_date}: {e}")
+        print(f"Aviso en extraccion HTTP para {target_date}: {e}")
 
     # 2. Extraer Kafka hacia Bronze
     try:
         extract_kafka_for_date(target_date, batch_id)
     except Exception as e:
-        print(f"⚠️ Aviso en extracción Kafka para {target_date}: {e}")
+        print(f"Aviso en extraccion Kafka para {target_date}: {e}")
 
     # 3. Transformaciones Bronze -> Silver -> Gold
     run_transformations()
-    print(f"🎉 Integración completada para la fecha {target_date}.")
+    print(f"Integracion completada para la fecha {target_date}.")
 
 def backfill_action(from_date: str, to_date: str):
-    print(f"🔄 Iniciando backfill desde {from_date} hasta {to_date}...")
+    print(f"Iniciando backfill desde {from_date} hasta {to_date}...")
     start_dt = datetime.strptime(from_date, "%Y-%m-%d").date()
     end_dt = datetime.strptime(to_date, "%Y-%m-%d").date()
 
@@ -40,7 +40,7 @@ def backfill_action(from_date: str, to_date: str):
         dt_str = current_dt.strftime("%Y-%m-%d")
         run_day_action(dt_str)
         current_dt += timedelta(days=1)
-    print(f"✅ Backfill finalizado de {from_date} a {to_date}.")
+    print(f"Backfill finalizado de {from_date} a {to_date}.")
 
 def main():
     parser = argparse.ArgumentParser(description="Data Engineer Challenge Pipeline CLI")
