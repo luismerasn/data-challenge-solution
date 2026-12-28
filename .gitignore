@@ -11,6 +11,7 @@ dist/
 build/
 target/
 logs/
+.run/
 dbt_packages/
 .user.yml
 platform/k6/results/
