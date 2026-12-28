@@ -156,6 +156,7 @@ def run_transformations():
                 SELECT
                     raw_data:ticket_id::string AS ticket_id,
                     line.value:line_no::int AS line_no,
+                    COALESCE(raw_data:version::int, 1) AS ticket_version,
                     UPPER(COALESCE(raw_data:ticket_type::string, 'SALE')) AS raw_line_type,
                     raw_data:ts::timestamp_ntz AS event_ts,
                     raw_data:store_code::string AS store_code,
@@ -168,23 +169,29 @@ def run_transformations():
                 FROM BRONZE.KAFKA_POS_A_TICKETS,
                      LATERAL FLATTEN(input => raw_data:lines) line
                 WHERE raw_data:ticket_id IS NOT NULL
+                  AND COALESCE(line.value:qty::int, 0) != 0
 
                 UNION ALL
 
                 SELECT
                     raw_data:ticket_id::string AS ticket_id,
                     raw_data:line_no::int AS line_no,
+                    1 AS ticket_version,
                     CASE WHEN raw_data:qty::int < 0 OR raw_data:net_amount::number(18,4) < 0 THEN 'RETURN' ELSE 'SALE' END AS raw_line_type,
                     TO_TIMESTAMP_NTZ(raw_data:local_datetime::string) AS event_ts,
                     raw_data:store_code::string AS store_code,
                     raw_data:sku::string AS sku,
                     raw_data:qty::int AS raw_qty,
-                    raw_data:net_amount::number(18, 4) AS raw_net_amount,
+                    LEAST(
+                        ABS(raw_data:net_amount::number(18, 4)),
+                        COALESCE(ABS(raw_data:gross_amount::number(18, 4)), ABS(raw_data:net_amount::number(18, 4)))
+                    ) AS raw_net_amount,
                     raw_data:currency::string AS currency,
                     'STORE' AS channel,
                     'pos-b' AS source_system
                 FROM BRONZE.POS_B_EXPORTS
                 WHERE raw_data:ticket_id IS NOT NULL
+                  AND COALESCE(raw_data:qty::int, 0) != 0
             ),
             deduped AS (
                 SELECT
@@ -192,10 +199,13 @@ def run_transformations():
                     r.line_no,
                     CASE WHEN r.raw_qty < 0 OR r.raw_line_type = 'RETURN' THEN 'RETURN' ELSE 'SALE' END AS line_type,
                     r.event_ts,
-                    COALESCE(
-                        TO_DATE(CONVERT_TIMEZONE('UTC', COALESCE(s.timezone, 'Europe/Madrid'), r.event_ts)),
-                        TO_DATE(r.event_ts)
-                    ) AS business_date,
+                    CASE
+                        WHEN r.source_system = 'pos-b' THEN TO_DATE(r.event_ts)
+                        ELSE COALESCE(
+                            TO_DATE(CONVERT_TIMEZONE('UTC', COALESCE(s.timezone, 'Europe/Madrid'), r.event_ts)),
+                            TO_DATE(r.event_ts)
+                        )
+                    END AS business_date,
                     r.store_code,
                     r.sku,
                     ABS(r.raw_qty) AS quantity,
@@ -204,9 +214,12 @@ def run_transformations():
                     r.channel,
                     r.source_system
                 FROM raw_all r
-                LEFT JOIN SILVER.STORES_HIST s
+                INNER JOIN SILVER.STORES_HIST s
                     ON r.store_code = s.store_code AND s.is_current = TRUE
-                QUALIFY ROW_NUMBER() OVER (PARTITION BY r.ticket_id, r.line_no ORDER BY r.event_ts DESC) = 1
+                QUALIFY ROW_NUMBER() OVER (
+                    PARTITION BY r.ticket_id, r.line_no
+                    ORDER BY r.ticket_version DESC, r.event_ts DESC
+                ) = 1
             )
             SELECT * FROM deduped
         ) src
@@ -306,10 +319,10 @@ def run_transformations():
                 t.line_type,
                 t.business_date,
                 t.store_code,
-                COALESCE(s.region, 'UNKNOWN') AS region,
+                COALESCE(s.region, ds.region, 'UNKNOWN') AS region,
                 t.sku,
-                COALESCE(p.family, 'UNKNOWN') AS family,
-                COALESCE(p.list_price_eur, 0) AS list_price_eur,
+                COALESCE(p.family, dp.family, 'UNKNOWN') AS family,
+                COALESCE(p.list_price_eur, dp.list_price_eur, 0) AS list_price_eur,
                 t.channel,
                 t.quantity,
                 t.net_amount_local,
@@ -326,14 +339,21 @@ def run_transformations():
                 ON t.store_code = s.store_code
                AND t.business_date >= s.valid_from
                AND (s.valid_to IS NULL OR t.business_date <= s.valid_to)
+            LEFT JOIN GOLD.DIM_STORE ds
+                ON t.store_code = ds.store_code
             LEFT JOIN SILVER.PRODUCTS_HIST p
                 ON t.sku = p.sku
                AND t.business_date >= p.valid_from
                AND (p.valid_to IS NULL OR t.business_date <= p.valid_to)
+            LEFT JOIN GOLD.DIM_PRODUCT dp
+                ON t.sku = dp.sku
             LEFT JOIN SILVER.FX_RATES fx
-                ON t.business_date = fx.rate_date
-               AND t.currency = fx.currency
-            QUALIFY ROW_NUMBER() OVER (PARTITION BY t.ticket_id, t.line_no ORDER BY t.event_ts DESC) = 1
+                ON t.currency = fx.currency
+               AND fx.rate_date <= t.business_date
+            QUALIFY ROW_NUMBER() OVER (
+                PARTITION BY t.ticket_id, t.line_no
+                ORDER BY t.event_ts DESC, fx.rate_date DESC NULLS LAST
+            ) = 1
         ) src
         ON target.ticket_id = src.ticket_id AND target.line_no = src.line_no
         WHEN MATCHED THEN UPDATE SET
