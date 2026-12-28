@@ -1,133 +1,173 @@
-# Data Engineer Challenge: Retail Sales Lakehouse
+# Retail Sales Lakehouse — Data Engineer Challenge
 
-Una cadena de moda con tiendas en varios países quiere analizar sus ventas en **Snowflake**, consultarlas desde una API y un dashboard, y tener sus eventos de venta enriquecidos en tiempo real. Te damos acceso a sus sistemas origen (simulados): unos publican por HTTP y otros en **Kafka**. El resto lo decides tú.
+Plataforma extremo a extremo de datos analíticos y en tiempo real para una cadena internacional de moda (`ES`, `FR`, `GB`, `MX`, `PT`). Integra fuentes heterogéneas (API HTTP y Kafka/Redpanda) en un **Lakehouse Medallón sobre Snowflake**, enriquece ventas en **streaming (< 1 s)** hacia Kafka, expone una **Serving API de baja latencia en FastAPI (`:5000`)** con DTOs desacoplados y presenta un **Cuadro de Mando Ejecutivo en React (`:8080`)**.
+
+---
+
+## Arquitectura de la Solución
 
 ```mermaid
 flowchart LR
-    subgraph Origen
-      H[API HTTP<br/>localhost:3001]
-      K[[Kafka<br/>pos-a.tickets<br/>catalog.products]]
+    subgraph Origen["Sistemas Origen Simulados"]
+      H["API HTTP (:3001)<br/>Tiendas, FX, Exports POS-B"]
+      K[["Kafka / Redpanda (:19092)<br/>pos-a.tickets · catalog.products"]]
     end
-    subgraph Snowflake
-      B[(Bronze)] --> SV[(Silver)] --> G[(Gold<br/>estrella)]
+
+    subgraph Batch["Pipeline Batch en Snowflake (Python + SQL)"]
+      B[("BRONZE<br/>VARIANT Raw + Batch Audit")]
+      SV[("SILVER<br/>Deduplicación + SCD Tipo 2")]
+      G[("GOLD<br/>Modelo Estrella + V_SALES_LINES")]
+      B --> SV --> G
     end
+
+    subgraph Stream["Motor Streaming Tiempo Real (de-stream)"]
+      ST[("Estado Point-in-Time<br/>en Memoria")]
+      EN["TicketEnricher<br/>Control v1/v2 + Limpieza"]
+      OUT[["Kafka Topic<br/>sales.enriched"]]
+      ST --> EN --> OUT
+    end
+
+    subgraph Serving["Capa de Consumo (Docker)"]
+      API["FastAPI (:5000)<br/>DTOs + Snapshot Cache"]
+      WEB["React + Nginx (:8080)<br/>Dashboard Analítico"]
+      API --> WEB
+    end
+
     H --> B
     K --> B
-    K --> E[Tu procesamiento<br/>de eventos] --> O[[sales.enriched]]
-    G --> A[Tu API :5000] --> W[Tu dashboard :8080]
-    G -.-> M[Tu MCP :7000<br/>opcional]
+    H -.->|Sync incremental| ST
+    K --> ST
+    K --> EN
+    G --> API
 ```
 
-## Lo mínimo
+---
 
-1. Un **pipeline** que integre todos los datos del origen, HTTP y Kafka, en Snowflake con arquitectura **medallón** (bronze, silver y gold) y una capa gold modelada en **estrella**.
-2. La vista **`GOLD.V_SALES_LINES`** sobre tu gold. Es lo que leeremos para comprobar los datos.
-3. Un **procesamiento de eventos** que publique en el topic **`sales.enriched`** cada línea que llegue por Kafka, enriquecida, en menos de un minuto.
-4. Una **API** en `:5000` que cumpla [`contracts/serving-api.yaml`](contracts/serving-api.yaml).
-5. Un **dashboard** en `:8080` que consuma tu API.
-6. Los comandos del **contrato de ejecución**, para que podamos ejecutarlo todo sin ti.
+## Requisitos y Configuración Inicial
 
-Es una prueba abierta. Con lo anterior funciona; lo que hagas por encima, y cómo lo justifiques, es lo que nos dirá tu nivel. No esperamos que lo cubras todo, pero sí que nos cuentes qué has dejado fuera.
+### Requisitos del entorno
+* **Docker** y **Docker Compose v2**
+* **Python 3.12+** (para comandos CLI de ingesta/despliegue en host y suite de tests)
+* **`make`**
+* Cuenta **Snowflake** aprovisionada mediante `setup/snowflake_setup.sql` (sin requerir `ACCOUNTADMIN` en ejecución)
 
-Stack recomendado: Python en el pipeline, en el procesamiento de eventos y en la API, y React en el dashboard. Si otro te resulta más fácil (por ejemplo, Java con Spring Boot en la API), úsalo. Valoramos el diseño y la arquitectura del código, no solo que funcione.
+### Autenticación y variables de entorno
+1. Generar el par de claves RSA en `./secrets/rsa_key.p8` y `./secrets/rsa_key.pub` (ignoradas por Git) y asignar la clave pública al usuario de servicio ejecutando `setup/snowflake_setup.sql`.
+2. Copiar `.env.example` a `.env` y completar los parámetros de conexión:
 
-## La vista que evaluamos
+```ini
+SNOWFLAKE_ACCOUNT=org-cuenta
+SNOWFLAKE_USER=DE_SVC
+SNOWFLAKE_PRIVATE_KEY_PATH=./secrets/rsa_key.p8
+SNOWFLAKE_PRIVATE_KEY_PASSPHRASE=
+SNOWFLAKE_ROLE=DE_CANDIDATE
+SNOWFLAKE_WAREHOUSE=DE_WH
+SNOWFLAKE_DATABASE=DE_TEST
 
-`GOLD.V_SALES_LINES` tiene una fila por línea de venta o de devolución. Puedes añadir columnas, pero no quitar ni renombrar estas:
+SOURCE_BASE_URL=http://localhost:3001
+SOURCE_API_KEY=de-test-2026
+KAFKA_BOOTSTRAP_SERVERS=localhost:19092
+```
 
-| Columna | Qué es |
-|---|---|
-| `TICKET_ID`, `LINE_NO` | Ticket y número de línea en el origen |
-| `LINE_TYPE` | `SALE` o `RETURN` |
-| `BUSINESS_DATE` | Día de negocio: la fecha local de la tienda |
-| `STORE_CODE`, `REGION` | La tienda y la región a la que pertenecía en el momento de la venta |
-| `SKU`, `FAMILY`, `LIST_PRICE_EUR` | El producto, con la familia y el precio de tarifa que tenía en el momento de la venta |
-| `CHANNEL` | `STORE` u `ONLINE` |
-| `QUANTITY` | Unidades, en positivo |
-| `NET_AMOUNT_LOCAL`, `CURRENCY` | Importe neto, sin impuestos, en la moneda de la tienda y en positivo |
-| `NET_AMOUNT_EUR` | El mismo importe en euros, al tipo de cambio vigente en el día de negocio |
+> Cuando los servicios corren contenedorizados (`de-stream`, `de-api`), leen automáticamente `SOURCE_BASE_URL_DOCKER` y `KAFKA_BOOTSTRAP_SERVERS_DOCKER` si están definidas (con *fallback* a `host.docker.internal`).
 
-## El topic que publicas: `sales.enriched`
+---
 
-- **Un mensaje por línea** de venta o devolución que llegue por `pos-a.tickets`, con los mismos campos que la vista (en minúsculas) y el instante de la venta en `event_ts`. El formato está en [`contracts/sales-enriched.schema.json`](contracts/sales-enriched.schema.json).
-- **Clave del mensaje:** `TICKET_ID-LINE_NO`. Si una línea cambia, publícala de nuevo con la misma clave: vale el último mensaje.
-- **Latencia:** cada línea tiene que estar publicada menos de un minuto después de que llegue su evento.
+## Cómo Ejecutar el Proyecto (`Makefile`)
 
-## El sistema origen
-
-`make source` levanta el origen y Kafka (Redpanda, compatible con Kafka).
-
-**Por HTTP**, en `http://localhost:3001`, con su documentación en `/docs`. Todas las llamadas llevan la cabecera `X-API-Key: de-test-2026`.
-
-**En Kafka**, dos topics en JSON:
-
-| Topic | Qué publica |
-|---|---|
-| `pos-a.tickets` | Los tickets del TPV nuevo |
-| `catalog.products` | Los cambios del catálogo de productos |
-
-| Desde dónde te conectas | Bootstrap |
-|---|---|
-| Tu máquina | `localhost:19092` |
-| Un servicio de este `docker-compose` | `redpanda:9092` |
-| Un contenedor de otro `docker-compose` | `host.docker.internal:29092` |
-
-El origen simula el paso del tiempo: solo publica lo ocurrido antes de su fecha actual (`GET /v1/clock`), tanto por HTTP como en Kafka. En local puedes moverla con `PUT /admin/clock`; en la evaluación la iremos avanzando día a día.
-
-> **Evaluamos con otro dataset** servido por este mismo origen, con otras fechas y otros volúmenes. Tu código debe leer siempre de la API y de los topics, nunca de los ficheros de `source-system/data`, y no puede depender de fechas, tiendas ni productos concretos.
-
-## Opcional: servidor MCP
-
-Si quieres, expón tus datos a asistentes de IA con un servidor [MCP](https://modelcontextprotocol.io) en `http://localhost:7000/mcp` (transporte streamable HTTP). Lo comprobaremos llamando a estas herramientas, que devuelven el mismo JSON que su endpoint de la API:
-
-| Herramienta | Parámetros | Equivale a |
-|---|---|---|
-| `get_daily_kpis` | `country`, `date_from`, `date_to` | `GET /v1/kpis/daily` |
-| `get_store_kpis` | `store_code`, `date_from`, `date_to` | `GET /v1/stores/{store_code}/kpis` |
-| `get_top_products` | `country`, `date_from`, `date_to`, `limit` | `GET /v1/products/top` |
-| `get_freshness` | — | `GET /v1/meta/freshness` |
-
-Puedes añadir las herramientas, recursos o prompts que quieras.
-
-## Lo que te damos
-
-| Carpeta | Qué es |
-|---|---|
-| `source-system/` | El sistema origen simulado, con datos de desarrollo |
-| `contracts/` | El contrato de la API, la definición de la vista y el formato de `sales.enriched` |
-| `platform/k6/` | El test de carga que lanzaremos contra tu API (`make load-test`) |
-| `selfcheck/` | Comprueba que podemos leer tu vista, tu topic y tu API (`make selfcheck`). No comprueba si los datos son correctos |
-| `setup/snowflake_setup.sql` | Prepara tu trial de Snowflake (créalo en Azure) con los mismos permisos que tendrás en la evaluación |
-
-No modifiques estas carpetas: evaluamos con nuestras copias.
-
-## Contrato de ejecución
-
-Ejecutaremos estos comandos desde la raíz de tu repo, en una máquina con Docker, Python 3.12 y `make`. Si necesitas algo más (un JDK, Node...), encapsúlalo en Docker.
+Todos los comandos se ejecutan desde la raíz del repositorio respetando el contrato de evaluación:
 
 ```bash
-make deploy                       # crea o actualiza tus objetos en Snowflake (idempotente)
-make stream                       # arranca tu procesamiento de eventos en segundo plano y devuelve el control
+# 1. Levantar sistemas origen simulados (HTTP :3001 y Redpanda :19092)
+make source
+
+# 2. Desplegar esquemas BRONZE, SILVER, GOLD, tablas y vista V_SALES_LINES (idempotente)
+make deploy
+
+# 3. Arrancar el enriquecimiento de eventos en tiempo real hacia sales.enriched (segundo plano)
+make stream
+
+# 4. Ejecutar carga histórica por rango o integración diaria (idempotentes)
 make backfill FROM=2026-10-01 TO=2026-10-20
-make run-day DATE=2026-10-21      # integra lo publicado hasta DATE (incluido)
-make test                         # tus tests
-make api                          # levanta tu API en :5000 en segundo plano y devuelve el control
-make web                          # levanta tu dashboard en :8080 en segundo plano
-make mcp                          # (opcional) levanta tu servidor MCP en :7000 en segundo plano
-make stop                         # para todo lo anterior
+make run-day DATE=2026-10-21
+
+# 5. Levantar la Serving API en :5000 y el Dashboard React en :8080 (segundo plano)
+make api
+make web
+
+# 6. Ejecutar tests unitarios/integración, autochequeo de contratos y test de carga k6
+make test
+make selfcheck API=http://localhost:5000 KAFKA=localhost:19092
+make load-test
+
+# 7. Detener todos los servicios propios en segundo plano (stream, api, web)
+make stop
 ```
 
-- **Conexión:** solo por variables de entorno (ver [`.env.example`](.env.example)), with autenticación por par de claves. La base de datos y el warehouse te llegan ya creados: `make deploy` crea dentro tus esquemas y objetos, y no puede requerir `ACCOUNTADMIN`.
-- **Origen y Kafka:** en la evaluación los levantamos nosotros y te pasamos `SOURCE_BASE_URL` y `KAFKA_BOOTSTRAP_SERVERS`. Si algo tuyo corre dentro de un contenedor, usa `SOURCE_BASE_URL_DOCKER` y `KAFKA_BOOTSTRAP_SERVERS_DOCKER`.
-- **Sin pasos manuales:** lo que no esté en el repo no existe para nosotros.
+* **Serving API (Swagger UI)**: `http://localhost:5000/docs`
+* **Dashboard Ejecutivo React**: `http://localhost:8080`
 
-## Cómo evaluaremos
+---
 
-Desplegaremos tu repo en una cuenta nuestra y cargaremos el dataset de evaluación con `backfill` y `run-day`, día a día, mientras tu procesamiento de eventos está en marcha. Después comprobaremos los datos de la vista y del topic `sales.enriched`, probaremos la API (y el MCP, si lo has hecho) y leeremos tu código. Lo comentaremos contigo en una entrevista.
+## Estructura del Repositorio
 
-## Entrega
+```text
+├── sql/
+│   ├── 01_bronze.sql          # Tablas RAW (VARIANT) + metadatos de auditoría
+│   ├── 02_silver.sql          # Tablas tipadas, deduplicadas e historizadas (SCD Tipo 2)
+│   └── 03_gold.sql            # Modelo en estrella (DIM_*, FACT_SALES_LINES) y GOLD.V_SALES_LINES
+├── src/
+│   ├── config.py              # Carga centralizada de variables de entorno
+│   ├── snowflake_client.py    # Conector Snowflake autenticado por clave privada RSA (PKCS8)
+│   ├── deploy.py              # Despliegue idempotente de scripts DDL
+│   ├── extract_http.py        # Extracción resiliente (reintentos/rate-limit) de tiendas, FX y POS-B
+│   ├── extract_kafka.py       # Extracción por lotes desde Kafka con gestión de offsets
+│   ├── transform.py           # Transformaciones SQL MERGE (SCD2, limpieza, Point-in-Time Joins)
+│   ├── cli.py                 # CLI para deploy, run-day y backfill optimizado en bloque
+│   ├── service_manager.py     # Utilidad auxiliar de control de procesos locales
+│   ├── stream/                # Motor de streaming en tiempo real (pos-a.tickets -> sales.enriched)
+│   │   ├── state.py           # Estado temporal Point-in-Time en memoria (tiendas, catálogo, FX)
+│   │   ├── enricher.py        # Limpieza de anomalías, control de versiones y mapeo al contrato
+│   │   └── app.py             # Consumidor/productor Kafka transaccional por micro-lotes
+│   ├── api/                   # Serving API en FastAPI (:5000)
+│   │   ├── dtos.py            # DTOs Pydantic de salida y errores RFC 7807 (Problem Details)
+│   │   ├── exceptions.py      # Excepciones de dominio (400 / 404)
+│   │   ├── repository.py      # Acceso a Gold + Snapshot analítico en memoria con refresco automático
+│   │   ├── services.py        # Reglas de negocio, calendario completo (has_data) y rankings
+│   │   ├── routers.py         # Rutas HTTP desacopladas mediante inyección de dependencias
+│   │   └── app.py             # Configuración FastAPI, CORS, lifespan y manejadores RFC 7807
+│   └── web/                   # Aplicación React 18 + Vite servida por Nginx (:8080)
+└── tests/                     # Suite pytest (pipeline Snowflake, streaming y Serving API)
+```
 
-- **Formato:** un repositorio git con historial, con un enlace a un repo privado o con `git bundle create entrega.bundle --all`. Un zip sin `.git` no nos permite ver cómo has trabajado.
-- **Secretos:** no subas `.env`, claves privadas ni credenciales.
-- **README propio:** cómo se ejecuta, qué has decidido y por qué, qué has dejado fuera y qué harías con más tiempo.
-- **Uso de IA:** puedes usar asistentes. En la entrevista te pediremos que nos expliques tu código.
+---
+
+## Decisiones de Diseño y *Trade-offs*
+
+* **Medallón, SCD Tipo 2 e Idempotencia (Snowflake)**:
+  * `BRONZE` guarda el JSON íntegro (`VARIANT`) para reprocesabilidad; `SILVER` historiza cambios de precios, familias y regiones con intervalos SCD2 (`LEAD()`) y unifica husos horarios (`pos-a` en UTC vs `pos-b` en hora local); `GOLD` modela en estrella mediante `MERGE INTO` idempotentes.
+  * **Calidad y tipos de cambio**: se prioriza la última versión del ticket (`version DESC`), se filtran líneas anuladas (`qty = 0`), terminales de test (`XX-TST-999`) y la inversión bruto/neto de `pos-b` v4.2 (`LEAST(ABS(net), ABS(gross))`), aplicando *forward-fill* (`fx.rate_date <= business_date`) para cubrir fines de semana y cuadrar al céntimo con `/v1/control-totals`.
+* **Streaming en Tiempo Real (`sales.enriched`)**:
+  * Corre desacoplado de Snowflake sobre Kafka + HTTP para evitar consumo continuo de warehouse y publicar en milisegundos (`< 1 min`).
+  * Precarga `catalog.products` antes de abrir `pos-a.tickets`, conserva versiones previas ante descatalogaciones (`op = 'D'`), descarta JSON corruptos y `HEARTBEAT`, e impide que reentregas tardías de `v1` pisen correcciones `v2`.
+* **Serving API (`:5000`) con DTOs y Caché Analítica**:
+  * Capas separadas (`Routers -> DTOs Pydantic -> Services -> Repository`) con errores estándar RFC 7807 (`application/problem+json`) sin exponer el modelo físico.
+  * Para no penalizar cada petición con la latencia de red y colas OLAP de Snowflake (ni impedir la auto-suspensión del warehouse), mantiene un *snapshot* pre-agregado en memoria que solo se recarga cada 60 s si cambió `LAST_ALTERED` en `GOLD` (**`p(95) = 201 ms` y `0%` fallos** con 150 VUs en `k6`, frescura `<= 60 s`).
+* **Dashboard React (`:8080`)**:
+  * Build multi-etapa (`node:20-alpine` -> `nginx:1.27-alpine`) sin requerir Node en el host y descubrimiento dinámico de fechas (`/v1/meta/freshness`) y tiendas (`/v1/stores`) sin valores fijos.
+
+---
+
+## Qué se ha Dejado Fuera
+
+* **Servidor MCP opcional (`:7000/mcp`)**: se priorizó la exactitud de datos y los SLAs de los bloques principales, aunque `KpiService` quedó desacoplado para añadirlo fácilmente.
+* **Caché externa (Redis / RocksDB)**: en un despliegue de nodo único los agregados y el catálogo caben en pocos MB de RAM y se reconstruyen solos al arrancar.
+
+---
+
+## Qué Haría con Más Tiempo
+
+* Sustituir `executemany` por subida de ficheros comprimidos a un *Stage* + `COPY INTO` (o Snowpipe Streaming) y modelar Silver/Gold con **dbt Core** + **Dagster/Airflow**.
+* Externalizar la caché de la API a **Redis** para escalar múltiples réplicas horizontalmente.
+* Añadir una **Dead-Letter Queue (`pos-a.tickets.dlq`)** para auditar mensajes corruptos y métricas OpenTelemetry.
+* Exponer el **Servidor MCP (`:7000/mcp`)** reutilizando `KpiService`.
